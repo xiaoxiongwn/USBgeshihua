@@ -141,6 +141,26 @@ def plan_second_partition(first: PartitionEntry, disk_sector_count: int) -> Part
     return build_partition_entry(start_lba, end_lba)
 
 
+def plan_clean_layout(disk_sector_count: int) -> tuple[PartitionEntry, PartitionEntry]:
+    """Plan the requested 10 MB FAT12 + remaining FAT32 layout.
+
+    This is intentionally separate from ``plan_second_partition``. The latter
+    preserves an already-existing first partition; this function is for the
+    explicit destructive rebuild mode and therefore creates both entries from
+    fixed requirements and the detected device size.
+    """
+    first = build_partition_entry(63, 20479, partition_type=0x0E)
+    if disk_sector_count <= first.end_lba + 1:
+        raise ValueError("磁盘容量不足以放置 10MB 第一分区和 FAT32 第二分区")
+    second = build_partition_entry(20480, disk_sector_count - 1, partition_type=0x0C)
+    # Validate the tail against the FAT32 metadata constraints before a write
+    # path can be enabled.
+    from fat32 import compute_fat32_layout
+
+    compute_fat32_layout(second.start_lba, second.sector_count)
+    return first, second
+
+
 def write_entry_to_mbr(mbr_sector: bytes, slot: int, entry: PartitionEntry) -> bytes:
     if not 0 <= slot <= 3:
         raise ValueError("MBR slot must be between 0 and 3")
@@ -149,6 +169,20 @@ def write_entry_to_mbr(mbr_sector: bytes, slot: int, entry: PartitionEntry) -> b
     output = bytearray(mbr_sector[:SECTOR_SIZE])
     offset = PARTITION_TABLE_OFFSET + slot * PARTITION_ENTRY_SIZE
     output[offset : offset + PARTITION_ENTRY_SIZE] = serialize_partition_entry(entry)
+    return bytes(output)
+
+
+def build_clean_mbr(
+    existing_mbr: bytes, first: PartitionEntry, second: PartitionEntry
+) -> bytes:
+    """Build a two-entry MBR while preserving bootstrap code and disk ID."""
+    if len(existing_mbr) < SECTOR_SIZE:
+        raise ValueError("MBR sector must be at least 512 bytes")
+    output = bytearray(existing_mbr[:SECTOR_SIZE])
+    output[PARTITION_TABLE_OFFSET:510] = b"\0" * 64
+    output[510:512] = MBR_SIGNATURE
+    output = bytearray(write_entry_to_mbr(bytes(output), 0, first))
+    output = bytearray(write_entry_to_mbr(bytes(output), 1, second))
     return bytes(output)
 
 

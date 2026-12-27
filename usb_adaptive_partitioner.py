@@ -27,14 +27,21 @@ from fat32 import (
     make_fsinfo_sector,
     make_initial_fat_sector,
 )
+from fat12 import (
+    compute_fat12_layout,
+    make_boot_sector as make_fat12_boot_sector,
+    make_initial_fat_sector as make_fat12_initial_fat_sector,
+)
 from partition_core import (
     MBRInfo,
     PartitionEntry,
     SECTOR_SIZE,
+    build_clean_mbr,
     build_partition_entry,
     detect_filesystem,
     parse_mbr,
     plan_second_partition,
+    plan_clean_layout,
     write_entry_to_mbr,
 )
 
@@ -256,6 +263,21 @@ def inspect_disk(disk: PhysicalDisk) -> Inspection:
     return Inspection(disk, mbr, first, second, filesystem, second_type)
 
 
+def inspect_rebuild_disk(disk: PhysicalDisk) -> Inspection:
+    """Inspect a disk for the explicit destructive two-partition rebuild."""
+    if disk.sector_size != SECTOR_SIZE:
+        raise ValueError(
+            f"磁盘使用 {disk.sector_size} 字节扇区；此版本只支持 512 字节扇区"
+        )
+    with Win32DiskHandle(disk.path) as handle:
+        mbr_sector = handle.read_at(0, SECTOR_SIZE)
+    mbr = parse_mbr(mbr_sector)
+    if not mbr.valid_signature:
+        raise ValueError("LBA 0 没有有效的 MBR 55 AA 签名；为避免选错磁盘，停止重建")
+    first, second = plan_clean_layout(disk.sector_count)
+    return Inspection(disk, mbr, first, second, None, second.partition_type)
+
+
 def backup_directory() -> Path:
     root = os.environ.get("LOCALAPPDATA") or str(Path.home())
     directory = Path(root) / "UsbAdaptivePartitioner" / "backups"
@@ -280,6 +302,18 @@ def save_mbr_backup(inspection: Inspection, original_mbr: bytes) -> Path:
     }
     json_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     return bin_path
+
+
+def save_rebuild_backup(
+    inspection: Inspection, original_mbr: bytes, original_first_region: bytes
+) -> tuple[Path, Path]:
+    """Save the exact MBR and the original first-10-MB region before rebuild."""
+    mbr_path = save_mbr_backup(inspection, original_mbr)
+    first_path = mbr_path.with_name(
+        mbr_path.name.replace(".mbr.bin", ".first10mb.bin")
+    )
+    first_path.write_bytes(original_first_region)
+    return mbr_path, first_path
 
 
 def _read_current_mbr(handle: Win32DiskHandle, inspection: Inspection) -> bytes:
@@ -330,6 +364,44 @@ def _write_fat(handle: Win32DiskHandle, offset: int, layout: Fat32Layout, progre
     handle.write_at(offset, initial)
 
 
+def _write_fat32_metadata(handle: Win32DiskHandle, entry: PartitionEntry) -> None:
+    layout = compute_fat32_layout(entry.start_lba, entry.sector_count)
+    volume_id = int(time.time()) & 0xFFFFFFFF
+    boot = make_boot_sector(layout, volume_id)
+    fsinfo = make_fsinfo_sector(layout)
+    partition_base = entry.start_lba * SECTOR_SIZE
+    _write_zeroes(handle, partition_base, layout.reserved_sectors * SECTOR_SIZE)
+    handle.write_at(partition_base, boot)
+    handle.write_at(partition_base + layout.fsinfo_sector * SECTOR_SIZE, fsinfo)
+    handle.write_at(partition_base + layout.backup_boot_sector * SECTOR_SIZE, boot)
+    handle.write_at(
+        partition_base + (layout.backup_boot_sector + 1) * SECTOR_SIZE, fsinfo
+    )
+    fat_base = partition_base + layout.reserved_sectors * SECTOR_SIZE
+    fat_bytes = layout.sectors_per_fat * SECTOR_SIZE
+    _write_fat(handle, fat_base, layout)
+    _write_fat(handle, fat_base + fat_bytes, layout)
+    root_offset = partition_base + layout.data_start_sector * SECTOR_SIZE
+    handle.write_at(root_offset, b"\0" * (layout.sectors_per_cluster * SECTOR_SIZE))
+
+
+def _write_fat12_partition(handle: Win32DiskHandle, entry: PartitionEntry) -> None:
+    layout = compute_fat12_layout(entry.start_lba, entry.sector_count)
+    boot = make_fat12_boot_sector(layout, volume_id=0x0C33707F)
+    partition_base = entry.start_lba * SECTOR_SIZE
+    _write_zeroes(handle, partition_base, layout.reserved_sectors * SECTOR_SIZE)
+    handle.write_at(partition_base, boot)
+    fat_base = partition_base + layout.reserved_sectors * SECTOR_SIZE
+    fat_bytes = layout.sectors_per_fat * SECTOR_SIZE
+    initial = make_fat12_initial_fat_sector(layout)
+    for offset in (fat_base, fat_base + fat_bytes):
+        handle.write_at(offset, initial)
+        if fat_bytes > SECTOR_SIZE:
+            _write_zeroes(handle, offset + SECTOR_SIZE, fat_bytes - SECTOR_SIZE)
+    root_offset = partition_base + layout.data_start_sector * SECTOR_SIZE
+    _write_zeroes(handle, root_offset, layout.root_dir_sectors * SECTOR_SIZE)
+
+
 def format_fat32_partition(inspection: Inspection) -> Path:
     """Create FAT32 metadata after an explicit user confirmation.
 
@@ -339,33 +411,47 @@ def format_fat32_partition(inspection: Inspection) -> Path:
     """
     if inspection.second_filesystem is not None:
         raise ValueError("检测到已有文件系统，格式化被禁止以保护原有数据")
-    layout = compute_fat32_layout(inspection.second.start_lba, inspection.second.sector_count)
-    volume_id = int(time.time()) & 0xFFFFFFFF
-    boot = make_boot_sector(layout, volume_id)
-    fsinfo = make_fsinfo_sector(layout)
     with Win32DiskHandle(inspection.disk.path, write=True) as handle:
         current = _read_current_mbr(handle, inspection)
         backup = save_mbr_backup(inspection, current)
         mbr_with_partition = write_entry_to_mbr(current, 1, inspection.second)
         handle.write_at(0, mbr_with_partition)
-        partition_base = inspection.second.start_lba * SECTOR_SIZE
-        _write_zeroes(handle, partition_base, layout.reserved_sectors * SECTOR_SIZE)
-        handle.write_at(partition_base, boot)
-        handle.write_at(partition_base + layout.fsinfo_sector * SECTOR_SIZE, fsinfo)
-        handle.write_at(partition_base + layout.backup_boot_sector * SECTOR_SIZE, boot)
-        handle.write_at(
-            partition_base + (layout.backup_boot_sector + 1) * SECTOR_SIZE, fsinfo
-        )
-        fat_base = partition_base + layout.reserved_sectors * SECTOR_SIZE
-        fat_bytes = layout.sectors_per_fat * SECTOR_SIZE
-        _write_fat(handle, fat_base, layout)
-        _write_fat(handle, fat_base + fat_bytes, layout)
-        root_offset = partition_base + layout.data_start_sector * SECTOR_SIZE
-        handle.write_at(root_offset, b"\0" * (layout.sectors_per_cluster * SECTOR_SIZE))
+        _write_fat32_metadata(handle, inspection.second)
         handle.flush()
-        if detect_filesystem(handle.read_at(partition_base, SECTOR_SIZE)) != "FAT32":
+        if detect_filesystem(
+            handle.read_at(inspection.second.start_lba * SECTOR_SIZE, SECTOR_SIZE)
+        ) != "FAT32":
             raise RuntimeError("格式化后回读不到 FAT32 引导扇区")
     return backup
+
+
+def rebuild_disk(inspection: Inspection) -> tuple[Path, Path]:
+    """Destructively create the requested FAT12 + FAT32 two-partition layout."""
+    with Win32DiskHandle(inspection.disk.path, write=True) as handle:
+        current = _read_current_mbr(handle, inspection)
+        first_region = handle.read_at(
+            inspection.first.start_lba * SECTOR_SIZE,
+            inspection.first.sector_count * SECTOR_SIZE,
+        )
+        mbr_path, first_path = save_rebuild_backup(
+            inspection, current, first_region
+        )
+        new_mbr = build_clean_mbr(current, inspection.first, inspection.second)
+        handle.write_at(0, new_mbr)
+        _write_fat12_partition(handle, inspection.first)
+        _write_fat32_metadata(handle, inspection.second)
+        handle.flush()
+        if handle.read_at(0, SECTOR_SIZE) != new_mbr:
+            raise RuntimeError("重建后回读 MBR 不一致")
+        if detect_filesystem(
+            handle.read_at(inspection.first.start_lba * SECTOR_SIZE, SECTOR_SIZE)
+        ) != "FAT12":
+            raise RuntimeError("重建后回读不到 FAT12 第一分区")
+        if detect_filesystem(
+            handle.read_at(inspection.second.start_lba * SECTOR_SIZE, SECTOR_SIZE)
+        ) != "FAT32":
+            raise RuntimeError("重建后回读不到 FAT32 第二分区")
+    return mbr_path, first_path
 
 
 class App(tk.Tk):
@@ -389,7 +475,7 @@ class App(tk.Tk):
         ttk.Label(frame, text=APP_NAME, font=("Segoe UI", 16, "bold")).pack(anchor=tk.W)
         ttk.Label(
             frame,
-            text="默认只新增 MBR 第二分区记录，不改动第一个 10MB 分区，也不格式化。",
+            text="保留模式不改数据；清空重建模式会删除 U 盘原有分区并建立 10MB FAT12 + 剩余空间 FAT32。",
         ).pack(anchor=tk.W, pady=(2, 12))
 
         select = ttk.LabelFrame(frame, text="1. 选择物理磁盘", padding=8)
@@ -403,11 +489,18 @@ class App(tk.Tk):
         mode.pack(fill=tk.X, pady=(10, 0))
         ttk.Radiobutton(
             mode, text="保留（默认）：只补分区表，不格式化", value="preserve", variable=self.mode_var,
-            command=self._update_buttons,
+            command=self._mode_changed,
         ).pack(anchor=tk.W)
         ttk.Radiobutton(
             mode, text="格式化为 FAT32：仅允许对未识别文件系统的后半段执行", value="format", variable=self.mode_var,
-            command=self._update_buttons,
+            command=self._mode_changed,
+        ).pack(anchor=tk.W)
+        ttk.Radiobutton(
+            mode,
+            text="清空并重建：删除全部数据，创建 10MB FAT12 + 剩余空间 FAT32",
+            value="rebuild",
+            variable=self.mode_var,
+            command=self._mode_changed,
         ).pack(anchor=tk.W)
         ttk.Checkbutton(
             mode, text="我已确认选择的是目标 U 盘，并接受可能的写入风险", variable=self.confirm_var,
@@ -429,6 +522,13 @@ class App(tk.Tk):
         self.apply_button.pack(side=tk.RIGHT)
         self.format_button = ttk.Button(bottom, text="格式化后半段为 FAT32", command=self.apply_format, state=tk.DISABLED)
         self.format_button.pack(side=tk.RIGHT, padx=(0, 8))
+        self.rebuild_button = ttk.Button(
+            bottom,
+            text="清空并重建整个 U 盘",
+            command=self.apply_rebuild,
+            state=tk.DISABLED,
+        )
+        self.rebuild_button.pack(side=tk.RIGHT, padx=(0, 8))
 
     def refresh_disks(self):
         self.inspection = None
@@ -462,7 +562,10 @@ class App(tk.Tk):
             messagebox.showwarning(APP_NAME, "请先选择一个物理磁盘")
             return
         try:
-            self.inspection = inspect_disk(disk)
+            if self.mode_var.get() == "rebuild":
+                self.inspection = inspect_rebuild_disk(disk)
+            else:
+                self.inspection = inspect_disk(disk)
         except Exception as exc:
             self.inspection = None
             self._set_report(f"检查失败：{exc}\n\n工具没有写入任何数据。")
@@ -470,6 +573,26 @@ class App(tk.Tk):
             self._update_buttons()
             return
         i = self.inspection
+        if self.mode_var.get() == "rebuild":
+            existing = []
+            for slot, entry in enumerate(i.mbr.entries, start=1):
+                if entry is not None:
+                    existing.append(f"  第 {slot} 项：{format_lba(entry)}")
+            existing_text = "\n".join(existing) if existing else "  未发现已有分区记录"
+            report = (
+                f"目标：{i.disk.path}\n"
+                f"容量：{format_bytes(i.disk.size_bytes)}，扇区大小：{i.disk.sector_size}\n"
+                f"MBR 签名：有效\n\n"
+                f"将删除当前所有分区记录：\n{existing_text}\n\n"
+                f"拟创建第一分区（FAT12，空白）：\n  {format_lba(i.first)}\n"
+                f"拟创建第二分区（FAT32，空白）：\n  {format_lba(i.second)}\n\n"
+                "这是清空重建模式：原有文件、分区和文件系统都会失去正常访问。\n"
+                "软件不会恢复上传的 PMF 文件内容，只创建符合要求的空白分区结构。\n"
+            )
+            self._set_report(report)
+            self.status_var.set("重建方案检查完成；确认磁盘后才能清空写入")
+            self._update_buttons()
+            return
         fs = i.second_filesystem or "未识别（可能未格式化或是特殊文件系统）"
         report = (
             f"目标：{i.disk.path}\n"
@@ -507,6 +630,14 @@ class App(tk.Tk):
             and self.inspection.second_filesystem is None
         )
         self.format_button.configure(state=tk.NORMAL if format_ready else tk.DISABLED)
+        rebuild_ready = ready and self.mode_var.get() == "rebuild"
+        self.rebuild_button.configure(state=tk.NORMAL if rebuild_ready else tk.DISABLED)
+
+    def _mode_changed(self):
+        self.inspection = None
+        self._set_report("")
+        self.status_var.set("模式已改变，请重新点击“检查”")
+        self._update_buttons()
 
     def apply_preserve(self):
         if self.inspection is None:
@@ -550,6 +681,34 @@ class App(tk.Tk):
             return
         messagebox.showinfo(APP_NAME, f"FAT32 已建立。MBR 备份已保存到：\n{backup}")
         self.status_var.set("已完成 FAT32 元数据写入；请重新插拔 U 盘并检查")
+        self._update_buttons()
+
+    def apply_rebuild(self):
+        if self.inspection is None:
+            return
+        i = self.inspection
+        if not messagebox.askyesno(
+            APP_NAME,
+            f"危险操作：将清空并重建 {i.disk.path}。\n"
+            f"容量：{format_bytes(i.disk.size_bytes)}\n\n"
+            "U 盘中所有原有文件、分区和文件系统都会失去正常访问。\n"
+            "将创建：前面 10MB FAT12 + 后面全部空间 FAT32。\n\n"
+            "请确认选择的确实是目标 U 盘，继续吗？",
+        ):
+            return
+        try:
+            mbr_backup, first_backup = rebuild_disk(i)
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"重建失败：{exc}")
+            self.status_var.set("重建失败或已停止")
+            return
+        messagebox.showinfo(
+            APP_NAME,
+            "重建完成，且已回读验证。\n\n"
+            f"MBR 备份：\n{mbr_backup}\n\n"
+            f"原第一分区区域备份：\n{first_backup}",
+        )
+        self.status_var.set("已完成 10MB FAT12 + 剩余空间 FAT32 重建；请重新插拔 U 盘")
         self._update_buttons()
 
 
