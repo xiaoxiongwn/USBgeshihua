@@ -17,6 +17,7 @@ import struct
 import sys
 import time
 import tkinter as tk
+import traceback
 from tkinter import messagebox, ttk
 from typing import Callable, Optional
 
@@ -47,6 +48,14 @@ from partition_core import (
 
 APP_NAME = "U盘自适应分区工具"
 MB = 1024 * 1024
+
+# WinError 5（拒绝访问）修复所需的控制码。写物理盘之前必须先锁卷/卸载，
+# 写完分区表后必须通知系统重新读取分区表，否则后续写 FAT 区域仍会被
+# 已挂载的旧卷挡住，同样报 WinError 5。
+IOCTL_DISK_UPDATE_PROPERTIES = 0x00070140
+IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = 0x00560000
+FSCTL_LOCK_VOLUME = 0x00090018
+FSCTL_DISMOUNT_VOLUME = 0x00090020
 
 
 def format_bytes(value: int) -> str:
@@ -210,6 +219,26 @@ class Win32DiskHandle:
             raise ctypes.WinError(ctypes.get_last_error())
         return output.raw[: returned.value]
 
+    def ioctl_no_output(self, code: int) -> None:
+        """DeviceIoControl with no input and no output (lock/dismount/...)."""
+        returned = wintypes.DWORD()
+        ok = self.kernel32.DeviceIoControl(
+            self.handle,
+            code,
+            None,
+            0,
+            None,
+            0,
+            ctypes.byref(returned),
+            None,
+        )
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def update_properties(self) -> None:
+        """Tell Windows to re-read the partition table (IOCTL_DISK_UPDATE_PROPERTIES)."""
+        self.ioctl_no_output(IOCTL_DISK_UPDATE_PROPERTIES)
+
     def geometry(self) -> tuple[int, int, int]:
         raw = self.ioctl(self.IOCTL_DISK_GET_DRIVE_GEOMETRY, 32)
         if len(raw) < 24:
@@ -222,6 +251,212 @@ class Win32DiskHandle:
         if len(raw) != 8:
             raise OSError("Windows returned an incomplete disk length")
         return struct.unpack("<q", raw)[0]
+
+
+def _volume_disk_extents(kernel32, handle) -> list[tuple[int, int]]:
+    """Return [(disk_number, starting_offset), ...] for an open volume."""
+    output = ctypes.create_string_buffer(4096)
+    returned = wintypes.DWORD()
+    ok = kernel32.DeviceIoControl(
+        handle,
+        IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+        None,
+        0,
+        output,
+        4096,
+        ctypes.byref(returned),
+        None,
+    )
+    if not ok or returned.value < 4:
+        return []
+    count = struct.unpack_from("<I", output.raw, 0)[0]
+    extents = []
+    for i in range(count):
+        offset = 4 + i * 24
+        if offset + 24 > returned.value:
+            break
+        disk_number = struct.unpack_from("<I", output.raw, offset)[0]
+        starting_offset = struct.unpack_from("<q", output.raw, offset + 8)[0]
+        extents.append((disk_number, starting_offset))
+    return extents
+
+
+def _enumerate_volume_candidates(kernel32) -> list[tuple[str, str]]:
+    """[(display_name, device_path), ...] for letters and GUID volumes."""
+    candidates: list[tuple[str, str]] = []
+    try:
+        drives = kernel32.GetLogicalDrives()
+    except Exception:
+        drives = 0
+    for bit in range(26):
+        if drives & (1 << bit):
+            letter = chr(ord("A") + bit)
+            candidates.append((f"{letter}:", rf"\\.\{letter}:"))
+    try:
+        kernel32.FindFirstVolumeW.restype = wintypes.HANDLE
+        kernel32.FindNextVolumeW.restype = wintypes.BOOL
+        kernel32.FindVolumeClose.restype = wintypes.BOOL
+        name = ctypes.create_unicode_buffer(512)
+        find = kernel32.FindFirstVolumeW(name, 512)
+        if find == Win32DiskHandle.INVALID_HANDLE_VALUE or not find:
+            return candidates
+        try:
+            while True:
+                volume_name = name.value
+                if volume_name.startswith("\\\\?\\"):
+                    device = "\\\\.\\" + volume_name[4:].rstrip("\\")
+                    candidates.append((volume_name.rstrip("\\"), device))
+                if not kernel32.FindNextVolumeW(find, name, 512):
+                    break
+        finally:
+            kernel32.FindVolumeClose(find)
+    except Exception:
+        pass
+    return candidates
+
+
+class LockedVolumes:
+    """Lock + dismount every mounted volume on one physical disk.
+
+    The volume handles must stay open until all raw writes finish: closing
+    a handle releases its lock, so the handles outlive the physical-disk
+    writes. Use as the outer context, with Win32DiskHandle inside it.
+    """
+
+    def __init__(self, disk_number: int):
+        self.disk_number = disk_number
+        self.locked: list[tuple[str, object]] = []
+        self.kernel32 = None
+        self._locked_signatures: set = set()
+
+    def __enter__(self) -> "LockedVolumes":
+        if os.name != "nt":
+            raise OSError("本工具只能在 Windows 上访问 PhysicalDrive")
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.GetLogicalDrives.restype = wintypes.DWORD
+        self.kernel32 = kernel32
+        try:
+            for display, device_path in _enumerate_volume_candidates(kernel32):
+                self._try_lock_one(kernel32, display, device_path)
+        except Exception:
+            self._close_all()
+            raise
+        return self
+
+    def _try_lock_one(self, kernel32, display: str, device_path: str) -> None:
+        handle = kernel32.CreateFileW(
+            device_path,
+            Win32DiskHandle.GENERIC_READ | Win32DiskHandle.GENERIC_WRITE,
+            Win32DiskHandle.FILE_SHARE_READ | Win32DiskHandle.FILE_SHARE_WRITE,
+            None,
+            Win32DiskHandle.OPEN_EXISTING,
+            0,
+            None,
+        )
+        if handle == Win32DiskHandle.INVALID_HANDLE_VALUE or not handle:
+            return  # No media / not a volume we can open; nothing to lock.
+        try:
+            extents = _volume_disk_extents(kernel32, handle)
+            if not extents:
+                return
+            if not any(disk == self.disk_number for disk, _ in extents):
+                return
+            signature = tuple(sorted(extents))
+            if signature in self._locked_signatures:
+                return  # Same volume seen again via letter + GUID path.
+            for code, verb in (
+                (FSCTL_LOCK_VOLUME, "锁定"),
+                (FSCTL_DISMOUNT_VOLUME, "卸载"),
+            ):
+                returned = wintypes.DWORD()
+                ok = kernel32.DeviceIoControl(
+                    handle, code, None, 0, None, 0,
+                    ctypes.byref(returned), None,
+                )
+                if not ok:
+                    err = ctypes.WinError(ctypes.get_last_error())
+                    raise RuntimeError(
+                        f"无法{verb}卷 {display}（磁盘 {self.disk_number}）：{err} "
+                        "请关闭打开该盘的资源管理器窗口、文件和杀毒软件扫描后重试。"
+                    )
+            self.locked.append((display, handle))
+            self._locked_signatures.add(signature)
+            handle = None  # Now owned by self.locked.
+        finally:
+            if handle is not None:
+                kernel32.CloseHandle(handle)
+
+    def _close_all(self) -> None:
+        if self.kernel32 is None:
+            return
+        for _display, handle in reversed(self.locked):
+            try:
+                self.kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+        self.locked = []
+
+    def __exit__(self, exc_type, exc, tb):
+        self._close_all()
+        return False
+
+
+def _log_error(exc: BaseException) -> Optional[Path]:
+    """Append the full traceback to error.log; return its path (best effort)."""
+    try:
+        log_path = backup_directory() / "error.log"
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(f"\n[{datetime.now().isoformat()}] {type(exc).__name__}: {exc}\n")
+            f.write(traceback.format_exc())
+        return log_path
+    except Exception:
+        return None
+
+
+def _is_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def ensure_admin() -> bool:
+    """Ensure the process runs elevated.
+
+    Returns True when already admin. Otherwise tries to relaunch itself
+    with runas (UAC prompt) and returns False so the current process exits.
+    If the user declines UAC or relaunch fails, shows why and returns False.
+    """
+    if os.name != "nt" or _is_admin():
+        return True
+    try:
+        if getattr(sys, "frozen", False):
+            executable, params = sys.executable, None
+        else:
+            executable = sys.executable
+            params = f'"{os.path.abspath(__file__)}"'
+            if len(sys.argv) > 1:
+                params += " " + " ".join(f'"{arg}"' for arg in sys.argv[1:])
+        ret = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", executable, params, None, 1
+        )
+        if ret is None or int(ret) <= 32:
+            raise OSError(f"ShellExecuteW runas 返回 {ret}")
+        return False  # Elevated copy started; this one should exit.
+    except Exception as exc:
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                "本工具需要管理员权限才能读写物理磁盘。\n"
+                "请右键选择“以管理员身份运行”，或在弹出的 UAC 对话框中点“是”。\n\n"
+                f"{exc}",
+                APP_NAME,
+                0x10,
+            )
+        except Exception:
+            pass
+        return False
 
 
 def enumerate_physical_disks(max_disks: int = 32) -> list[PhysicalDisk]:
@@ -325,15 +560,17 @@ def _read_current_mbr(handle: Win32DiskHandle, inspection: Inspection) -> bytes:
 
 def apply_partition_table(inspection: Inspection) -> Path:
     """Add only MBR slot 2 and verify the exact sector after writing."""
-    with Win32DiskHandle(inspection.disk.path, write=True) as handle:
-        current = _read_current_mbr(handle, inspection)
-        backup = save_mbr_backup(inspection, current)
-        updated = write_entry_to_mbr(current, 1, inspection.second)
-        handle.write_at(0, updated)
-        handle.flush()
-        verified = handle.read_at(0, SECTOR_SIZE)
-        if verified != updated:
-            raise RuntimeError("写入后回读 MBR 不一致")
+    with LockedVolumes(inspection.disk.number):
+        with Win32DiskHandle(inspection.disk.path, write=True) as handle:
+            current = _read_current_mbr(handle, inspection)
+            backup = save_mbr_backup(inspection, current)
+            updated = write_entry_to_mbr(current, 1, inspection.second)
+            handle.write_at(0, updated)
+            handle.flush()
+            handle.update_properties()
+            verified = handle.read_at(0, SECTOR_SIZE)
+            if verified != updated:
+                raise RuntimeError("写入后回读 MBR 不一致")
     return backup
 
 
@@ -411,47 +648,67 @@ def format_fat32_partition(inspection: Inspection) -> Path:
     """
     if inspection.second_filesystem is not None:
         raise ValueError("检测到已有文件系统，格式化被禁止以保护原有数据")
-    with Win32DiskHandle(inspection.disk.path, write=True) as handle:
-        current = _read_current_mbr(handle, inspection)
-        backup = save_mbr_backup(inspection, current)
-        mbr_with_partition = write_entry_to_mbr(current, 1, inspection.second)
-        handle.write_at(0, mbr_with_partition)
-        _write_fat32_metadata(handle, inspection.second)
-        handle.flush()
-        if detect_filesystem(
-            handle.read_at(inspection.second.start_lba * SECTOR_SIZE, SECTOR_SIZE)
-        ) != "FAT32":
-            raise RuntimeError("格式化后回读不到 FAT32 引导扇区")
+    with LockedVolumes(inspection.disk.number):
+        with Win32DiskHandle(inspection.disk.path, write=True) as handle:
+            current = _read_current_mbr(handle, inspection)
+            backup = save_mbr_backup(inspection, current)
+            mbr_with_partition = write_entry_to_mbr(current, 1, inspection.second)
+            handle.write_at(0, mbr_with_partition)
+            _write_fat32_metadata(handle, inspection.second)
+            handle.flush()
+            handle.update_properties()
+            if detect_filesystem(
+                handle.read_at(inspection.second.start_lba * SECTOR_SIZE, SECTOR_SIZE)
+            ) != "FAT32":
+                raise RuntimeError("格式化后回读不到 FAT32 引导扇区")
     return backup
 
 
 def rebuild_disk(inspection: Inspection) -> tuple[Path, Path]:
     """Destructively create the requested FAT12 + FAT32 two-partition layout."""
-    with Win32DiskHandle(inspection.disk.path, write=True) as handle:
-        current = _read_current_mbr(handle, inspection)
-        first_region = handle.read_at(
-            inspection.first.start_lba * SECTOR_SIZE,
-            inspection.first.sector_count * SECTOR_SIZE,
-        )
-        mbr_path, first_path = save_rebuild_backup(
-            inspection, current, first_region
-        )
-        new_mbr = build_clean_mbr(current, inspection.first, inspection.second)
-        handle.write_at(0, new_mbr)
-        _write_fat12_partition(handle, inspection.first)
-        _write_fat32_metadata(handle, inspection.second)
-        handle.flush()
-        if handle.read_at(0, SECTOR_SIZE) != new_mbr:
-            raise RuntimeError("重建后回读 MBR 不一致")
-        if detect_filesystem(
-            handle.read_at(inspection.first.start_lba * SECTOR_SIZE, SECTOR_SIZE)
-        ) != "FAT12":
-            raise RuntimeError("重建后回读不到 FAT12 第一分区")
-        if detect_filesystem(
-            handle.read_at(inspection.second.start_lba * SECTOR_SIZE, SECTOR_SIZE)
-        ) != "FAT32":
-            raise RuntimeError("重建后回读不到 FAT32 第二分区")
-    return mbr_path, first_path
+    try:
+        with LockedVolumes(inspection.disk.number):
+            with Win32DiskHandle(inspection.disk.path, write=True) as handle:
+                current = _read_current_mbr(handle, inspection)
+                first_region = handle.read_at(
+                    inspection.first.start_lba * SECTOR_SIZE,
+                    inspection.first.sector_count * SECTOR_SIZE,
+                )
+                mbr_path, first_path = save_rebuild_backup(
+                    inspection, current, first_region
+                )
+                new_mbr = build_clean_mbr(current, inspection.first, inspection.second)
+                try:
+                    handle.write_at(0, new_mbr)
+                except Exception as exc:
+                    raise RuntimeError(f"重建步骤【写 MBR】失败：{exc}") from exc
+                try:
+                    _write_fat12_partition(handle, inspection.first)
+                except Exception as exc:
+                    raise RuntimeError(f"重建步骤【写 FAT12 第一分区】失败：{exc}") from exc
+                try:
+                    _write_fat32_metadata(handle, inspection.second)
+                except Exception as exc:
+                    raise RuntimeError(f"重建步骤【写 FAT32 第二分区】失败：{exc}") from exc
+                handle.flush()
+                handle.update_properties()
+                if handle.read_at(0, SECTOR_SIZE) != new_mbr:
+                    raise RuntimeError("重建后回读 MBR 不一致")
+                if detect_filesystem(
+                    handle.read_at(inspection.first.start_lba * SECTOR_SIZE, SECTOR_SIZE)
+                ) != "FAT12":
+                    raise RuntimeError("重建后回读不到 FAT12 第一分区")
+                if detect_filesystem(
+                    handle.read_at(inspection.second.start_lba * SECTOR_SIZE, SECTOR_SIZE)
+                ) != "FAT32":
+                    raise RuntimeError("重建后回读不到 FAT32 第二分区")
+        return mbr_path, first_path
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        # CreateFile 失败等发生在任何命名步骤之前的错误，在这里补一个步骤名，
+        # 否则界面上又只剩一个光秃秃的 WinError 5。
+        raise RuntimeError(f"重建步骤【打开物理磁盘/锁定卷】失败：{exc}") from exc
 
 
 class App(tk.Tk):
@@ -652,7 +909,9 @@ class App(tk.Tk):
         try:
             backup = apply_partition_table(i)
         except Exception as exc:
-            messagebox.showerror(APP_NAME, f"写入失败：{exc}")
+            log_path = _log_error(exc)
+            detail = f"\n\n详细堆栈已写入：\n{log_path}" if log_path else ""
+            messagebox.showerror(APP_NAME, f"写入失败：{exc}{detail}")
             self.status_var.set("写入失败或已停止")
             return
         messagebox.showinfo(APP_NAME, f"完成。MBR 备份已保存到：\n{backup}")
@@ -676,7 +935,9 @@ class App(tk.Tk):
         try:
             backup = format_fat32_partition(i)
         except Exception as exc:
-            messagebox.showerror(APP_NAME, f"格式化失败：{exc}")
+            log_path = _log_error(exc)
+            detail = f"\n\n详细堆栈已写入：\n{log_path}" if log_path else ""
+            messagebox.showerror(APP_NAME, f"格式化失败：{exc}{detail}")
             self.status_var.set("格式化失败或已停止")
             return
         messagebox.showinfo(APP_NAME, f"FAT32 已建立。MBR 备份已保存到：\n{backup}")
@@ -699,7 +960,9 @@ class App(tk.Tk):
         try:
             mbr_backup, first_backup = rebuild_disk(i)
         except Exception as exc:
-            messagebox.showerror(APP_NAME, f"重建失败：{exc}")
+            log_path = _log_error(exc)
+            detail = f"\n\n详细堆栈已写入：\n{log_path}" if log_path else ""
+            messagebox.showerror(APP_NAME, f"重建失败：{exc}{detail}")
             self.status_var.set("重建失败或已停止")
             return
         messagebox.showinfo(
@@ -716,6 +979,10 @@ def main() -> int:
     if os.name != "nt":
         print("U盘自适应分区工具只能在 Windows 上运行。")
         return 2
+    if not ensure_admin():
+        # Already relaunched elevated, or the user declined UAC / relaunch
+        # failed (a message was shown). Either way this copy must exit.
+        return 0
     app = App()
     app.mainloop()
     return 0
