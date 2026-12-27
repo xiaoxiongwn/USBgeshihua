@@ -253,6 +253,32 @@ class Win32DiskHandle:
         return struct.unpack("<q", raw)[0]
 
 
+def _parse_volume_disk_extents(raw: bytes) -> list[tuple[int, int]]:
+    """Parse an IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS output buffer.
+
+    Return [(disk_number, starting_offset), ...].
+
+    NOTE on alignment: VOLUME_DISK_EXTENTS is
+    ``DWORD NumberOfDiskExtents; DISK_EXTENT Extents[]`` and DISK_EXTENT
+    contains 8-byte LARGE_INTEGERs, so the first extent starts at offset 8,
+    NOT offset 4 -- bytes 4..7 are padding. Reading DiskNumber at offset 4
+    always yields 0, which made LockedVolumes lock nothing on any disk
+    numbered >= 1 (and would have matched everything on disk 0).
+    """
+    if len(raw) < 4:
+        return []
+    count = struct.unpack_from("<I", raw, 0)[0]
+    extents = []
+    for i in range(count):
+        base = 8 + i * 24
+        if base + 24 > len(raw):
+            break
+        disk_number = struct.unpack_from("<I", raw, base)[0]
+        starting_offset = struct.unpack_from("<q", raw, base + 8)[0]
+        extents.append((disk_number, starting_offset))
+    return extents
+
+
 def _volume_disk_extents(kernel32, handle) -> list[tuple[int, int]]:
     """Return [(disk_number, starting_offset), ...] for an open volume."""
     output = ctypes.create_string_buffer(4096)
@@ -269,16 +295,7 @@ def _volume_disk_extents(kernel32, handle) -> list[tuple[int, int]]:
     )
     if not ok or returned.value < 4:
         return []
-    count = struct.unpack_from("<I", output.raw, 0)[0]
-    extents = []
-    for i in range(count):
-        offset = 4 + i * 24
-        if offset + 24 > returned.value:
-            break
-        disk_number = struct.unpack_from("<I", output.raw, offset)[0]
-        starting_offset = struct.unpack_from("<q", output.raw, offset + 8)[0]
-        extents.append((disk_number, starting_offset))
-    return extents
+    return _parse_volume_disk_extents(output.raw[: returned.value])
 
 
 def _enumerate_volume_candidates(kernel32) -> list[tuple[str, str]]:
@@ -396,6 +413,12 @@ class LockedVolumes:
             except Exception:
                 pass
         self.locked = []
+
+    @property
+    def locked_names(self) -> str:
+        if not self.locked:
+            return "无"
+        return ", ".join(display for display, _ in self.locked)
 
     def __exit__(self, exc_type, exc, tb):
         self._close_all()
@@ -667,7 +690,7 @@ def format_fat32_partition(inspection: Inspection) -> Path:
 def rebuild_disk(inspection: Inspection) -> tuple[Path, Path]:
     """Destructively create the requested FAT12 + FAT32 two-partition layout."""
     try:
-        with LockedVolumes(inspection.disk.number):
+        with LockedVolumes(inspection.disk.number) as locked:
             with Win32DiskHandle(inspection.disk.path, write=True) as handle:
                 current = _read_current_mbr(handle, inspection)
                 first_region = handle.read_at(
@@ -685,11 +708,15 @@ def rebuild_disk(inspection: Inspection) -> tuple[Path, Path]:
                 try:
                     _write_fat12_partition(handle, inspection.first)
                 except Exception as exc:
-                    raise RuntimeError(f"重建步骤【写 FAT12 第一分区】失败：{exc}") from exc
+                    raise RuntimeError(
+                        f"重建步骤【写 FAT12 第一分区】失败（已锁定卷：{locked.locked_names}）：{exc}"
+                    ) from exc
                 try:
                     _write_fat32_metadata(handle, inspection.second)
                 except Exception as exc:
-                    raise RuntimeError(f"重建步骤【写 FAT32 第二分区】失败：{exc}") from exc
+                    raise RuntimeError(
+                        f"重建步骤【写 FAT32 第二分区】失败（已锁定卷：{locked.locked_names}）：{exc}"
+                    ) from exc
                 handle.flush()
                 handle.update_properties()
                 if handle.read_at(0, SECTOR_SIZE) != new_mbr:
