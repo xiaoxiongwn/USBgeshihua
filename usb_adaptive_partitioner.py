@@ -658,7 +658,7 @@ def _write_fat12_partition(handle: Win32DiskHandle, entry: PartitionEntry) -> No
         handle.write_at(offset, initial)
         if fat_bytes > SECTOR_SIZE:
             _write_zeroes(handle, offset + SECTOR_SIZE, fat_bytes - SECTOR_SIZE)
-    root_offset = partition_base + layout.data_start_sector * SECTOR_SIZE
+    root_offset = partition_base + layout.root_dir_start_sector * SECTOR_SIZE
     _write_zeroes(handle, root_offset, layout.root_dir_sectors * SECTOR_SIZE)
 
 
