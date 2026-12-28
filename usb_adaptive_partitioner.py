@@ -39,10 +39,12 @@ from partition_core import (
     SECTOR_SIZE,
     build_clean_mbr,
     build_partition_entry,
+    build_single_mbr,
     detect_filesystem,
     parse_mbr,
     plan_second_partition,
     plan_clean_layout,
+    plan_single_partition,
     write_entry_to_mbr,
 )
 
@@ -536,6 +538,27 @@ def inspect_rebuild_disk(disk: PhysicalDisk) -> Inspection:
     return Inspection(disk, mbr, first, second, None, second.partition_type)
 
 
+def inspect_restore_disk(disk: PhysicalDisk) -> Inspection:
+    """Inspect a disk for the explicit destructive single-partition restore.
+
+    The returned Inspection reuses ``first`` for the single planned
+    partition; ``second`` is the same entry and is never written as a
+    second partition. This restores the disk to one ordinary empty FAT32
+    volume, not to the original files or the original partition table.
+    """
+    if disk.sector_size != SECTOR_SIZE:
+        raise ValueError(
+            f"磁盘使用 {disk.sector_size} 字节扇区；此版本只支持 512 字节扇区"
+        )
+    with Win32DiskHandle(disk.path) as handle:
+        mbr_sector = handle.read_at(0, SECTOR_SIZE)
+    mbr = parse_mbr(mbr_sector)
+    if not mbr.valid_signature:
+        raise ValueError("LBA 0 没有有效的 MBR 55 AA 签名；为避免选错磁盘，停止恢复")
+    single = plan_single_partition(disk.sector_count)
+    return Inspection(disk, mbr, single, single, None, single.partition_type)
+
+
 def backup_directory() -> Path:
     root = os.environ.get("LOCALAPPDATA") or str(Path.home())
     directory = Path(root) / "UsbAdaptivePartitioner" / "backups"
@@ -738,6 +761,46 @@ def rebuild_disk(inspection: Inspection) -> tuple[Path, Path]:
         raise RuntimeError(f"重建步骤【打开物理磁盘/锁定卷】失败：{exc}") from exc
 
 
+def restore_disk(inspection: Inspection) -> Path:
+    """Destructively restore the disk to one empty FAT32 partition.
+
+    Deletes every partition record and creates a single FAT32 partition
+    from LBA 2048 to the end of the disk. This makes the stick an ordinary
+    single-volume USB drive again; it does not bring back the original
+    files or the original partition table, which the tool never backed up
+    in full.
+    """
+    try:
+        with LockedVolumes(inspection.disk.number) as locked:
+            with Win32DiskHandle(inspection.disk.path, write=True) as handle:
+                current = _read_current_mbr(handle, inspection)
+                backup = save_mbr_backup(inspection, current)
+                new_mbr = build_single_mbr(current, inspection.first)
+                try:
+                    handle.write_at(0, new_mbr)
+                except Exception as exc:
+                    raise RuntimeError(f"恢复步骤【写 MBR】失败：{exc}") from exc
+                try:
+                    _write_fat32_metadata(handle, inspection.first)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"恢复步骤【写 FAT32 单分区】失败（已锁定卷：{locked.locked_names}）：{exc}"
+                    ) from exc
+                handle.flush()
+                handle.update_properties()
+                if handle.read_at(0, SECTOR_SIZE) != new_mbr:
+                    raise RuntimeError("恢复后回读 MBR 不一致")
+                if detect_filesystem(
+                    handle.read_at(inspection.first.start_lba * SECTOR_SIZE, SECTOR_SIZE)
+                ) != "FAT32":
+                    raise RuntimeError("恢复后回读不到 FAT32 单分区")
+        return backup
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"恢复步骤【打开物理磁盘/锁定卷】失败：{exc}") from exc
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -759,7 +822,7 @@ class App(tk.Tk):
         ttk.Label(frame, text=APP_NAME, font=("Segoe UI", 16, "bold")).pack(anchor=tk.W)
         ttk.Label(
             frame,
-            text="保留模式不改数据；清空重建模式会删除 U 盘原有分区并建立 10MB FAT12 + 剩余空间 FAT32。",
+            text="保留模式不改数据；清空重建模式会删除 U 盘原有分区并建立 10MB FAT12 + 剩余空间 FAT32；恢复单分区模式会删除全部分区并建立一个占满全盘的 FAT32 分区。",
         ).pack(anchor=tk.W, pady=(2, 12))
 
         select = ttk.LabelFrame(frame, text="1. 选择物理磁盘", padding=8)
@@ -783,6 +846,13 @@ class App(tk.Tk):
             mode,
             text="清空并重建：删除全部数据，创建 10MB FAT12 + 剩余空间 FAT32",
             value="rebuild",
+            variable=self.mode_var,
+            command=self._mode_changed,
+        ).pack(anchor=tk.W)
+        ttk.Radiobutton(
+            mode,
+            text="恢复单分区：删除全部分区，建立一个占满全盘的 FAT32 分区",
+            value="restore",
             variable=self.mode_var,
             command=self._mode_changed,
         ).pack(anchor=tk.W)
@@ -813,6 +883,13 @@ class App(tk.Tk):
             state=tk.DISABLED,
         )
         self.rebuild_button.pack(side=tk.RIGHT, padx=(0, 8))
+        self.restore_button = ttk.Button(
+            bottom,
+            text="恢复为单个分区",
+            command=self.apply_restore,
+            state=tk.DISABLED,
+        )
+        self.restore_button.pack(side=tk.RIGHT, padx=(0, 8))
 
     def refresh_disks(self):
         self.inspection = None
@@ -848,6 +925,8 @@ class App(tk.Tk):
         try:
             if self.mode_var.get() == "rebuild":
                 self.inspection = inspect_rebuild_disk(disk)
+            elif self.mode_var.get() == "restore":
+                self.inspection = inspect_restore_disk(disk)
             else:
                 self.inspection = inspect_disk(disk)
         except Exception as exc:
@@ -857,6 +936,26 @@ class App(tk.Tk):
             self._update_buttons()
             return
         i = self.inspection
+        if self.mode_var.get() == "restore":
+            existing = []
+            for slot, entry in enumerate(i.mbr.entries, start=1):
+                if entry is not None:
+                    existing.append(f"  第 {slot} 项：{format_lba(entry)}")
+            existing_text = "\n".join(existing) if existing else "  未发现已有分区记录"
+            report = (
+                f"目标：{i.disk.path}\n"
+                f"容量：{format_bytes(i.disk.size_bytes)}，扇区大小：{i.disk.sector_size}\n"
+                f"MBR 签名：有效\n\n"
+                f"将删除当前所有分区记录：\n{existing_text}\n\n"
+                f"拟创建单个分区（FAT32，空白，从 LBA 2048 开始）：\n  {format_lba(i.first)}\n\n"
+                "这是恢复单分区模式：U 盘会变回一个占满全盘的普通 FAT32 分区。\n"
+                "它恢复不了原来的文件和原来的分区表，工具从没有完整备份过它们；\n"
+                "写入前只会备份当前 MBR，原 MBR 备份保存在备份目录里。\n"
+            )
+            self._set_report(report)
+            self.status_var.set("恢复方案检查完成；确认磁盘后才能清空写入")
+            self._update_buttons()
+            return
         if self.mode_var.get() == "rebuild":
             existing = []
             for slot, entry in enumerate(i.mbr.entries, start=1):
@@ -916,6 +1015,8 @@ class App(tk.Tk):
         self.format_button.configure(state=tk.NORMAL if format_ready else tk.DISABLED)
         rebuild_ready = ready and self.mode_var.get() == "rebuild"
         self.rebuild_button.configure(state=tk.NORMAL if rebuild_ready else tk.DISABLED)
+        restore_ready = ready and self.mode_var.get() == "restore"
+        self.restore_button.configure(state=tk.NORMAL if restore_ready else tk.DISABLED)
 
     def _mode_changed(self):
         self.inspection = None
@@ -999,6 +1100,36 @@ class App(tk.Tk):
             f"原第一分区区域备份：\n{first_backup}",
         )
         self.status_var.set("已完成 10MB FAT12 + 剩余空间 FAT32 重建；请重新插拔 U 盘")
+        self._update_buttons()
+
+    def apply_restore(self):
+        if self.inspection is None:
+            return
+        i = self.inspection
+        if not messagebox.askyesno(
+            APP_NAME,
+            f"危险操作：将恢复 {i.disk.path} 为单个分区。\n"
+            f"容量：{format_bytes(i.disk.size_bytes)}\n\n"
+            "U 盘中所有原有分区、文件系统和文件都会失去正常访问。\n"
+            "将创建：一个从 LBA 2048 开始、占满全盘的 FAT32 空分区。\n"
+            "这恢复不了原来的文件和原来的分区表。\n\n"
+            "请确认选择的确实是目标 U 盘，继续吗？",
+        ):
+            return
+        try:
+            backup = restore_disk(i)
+        except Exception as exc:
+            log_path = _log_error(exc)
+            detail = f"\n\n详细堆栈已写入：\n{log_path}" if log_path else ""
+            messagebox.showerror(APP_NAME, f"恢复失败：{exc}{detail}")
+            self.status_var.set("恢复失败或已停止")
+            return
+        messagebox.showinfo(
+            APP_NAME,
+            "恢复完成，且已回读验证。\n\n"
+            f"MBR 备份：\n{backup}",
+        )
+        self.status_var.set("已恢复为单个 FAT32 分区；请重新插拔 U 盘")
         self._update_buttons()
 
 
