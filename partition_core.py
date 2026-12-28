@@ -161,6 +161,38 @@ def plan_clean_layout(disk_sector_count: int) -> tuple[PartitionEntry, Partition
     return first, second
 
 
+# Start of a restored single partition: 2048 sectors = 1 MiB, the modern
+# Windows alignment for a first partition (the rebuild layout instead uses
+# the legacy LBA 63 start to match the original DiskGenius backup).
+SINGLE_PARTITION_START_LBA = 2048
+
+
+def plan_single_partition(
+    disk_sector_count: int, start_lba: int = SINGLE_PARTITION_START_LBA
+) -> PartitionEntry:
+    """Plan one FAT32 partition covering the rest of the disk.
+
+    This is the "restore to a normal USB stick" layout: a single partition
+    from ``start_lba`` to the end of the disk, type 0x0C, not bootable.
+    It does not restore the original files or the original partition table
+    -- the tool never backed those up in full -- it only makes the disk one
+    empty, ordinary FAT32 volume again.
+    """
+    if disk_sector_count <= 0 or disk_sector_count > MAX_MBR_LBA + 1:
+        raise ValueError("disk sector count is outside the MBR range")
+    if start_lba < 1 or start_lba >= disk_sector_count:
+        raise ValueError("single-partition start is outside the disk")
+    entry = build_partition_entry(
+        start_lba, disk_sector_count - 1, partition_type=0x0C
+    )
+    # Validate against the FAT32 metadata constraints before a write path
+    # can be enabled, mirroring plan_clean_layout.
+    from fat32 import compute_fat32_layout
+
+    compute_fat32_layout(entry.start_lba, entry.sector_count)
+    return entry
+
+
 def write_entry_to_mbr(mbr_sector: bytes, slot: int, entry: PartitionEntry) -> bytes:
     if not 0 <= slot <= 3:
         raise ValueError("MBR slot must be between 0 and 3")
@@ -183,6 +215,17 @@ def build_clean_mbr(
     output[510:512] = MBR_SIGNATURE
     output = bytearray(write_entry_to_mbr(bytes(output), 0, first))
     output = bytearray(write_entry_to_mbr(bytes(output), 1, second))
+    return bytes(output)
+
+
+def build_single_mbr(existing_mbr: bytes, entry: PartitionEntry) -> bytes:
+    """Build a one-entry MBR while preserving bootstrap code and disk ID."""
+    if len(existing_mbr) < SECTOR_SIZE:
+        raise ValueError("MBR sector must be at least 512 bytes")
+    output = bytearray(existing_mbr[:SECTOR_SIZE])
+    output[PARTITION_TABLE_OFFSET:510] = b"\0" * 64
+    output[510:512] = MBR_SIGNATURE
+    output = bytearray(write_entry_to_mbr(bytes(output), 0, entry))
     return bytes(output)
 
 
