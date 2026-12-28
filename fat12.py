@@ -26,12 +26,20 @@ class Fat12Layout:
         return math.ceil(self.root_entries * 32 / self.bytes_per_sector)
 
     @property
+    def root_dir_start_sector(self) -> int:
+        """First sector of the fixed FAT12 root directory.
+
+        The root directory sits between the FATs and the data area, so its
+        start is reserved + fat_count * sectors_per_fat -- NOT
+        data_start_sector, which already includes the root directory itself.
+        Using data_start_sector here zeroes the first data clusters instead
+        and leaves the real root directory full of old entries.
+        """
+        return self.reserved_sectors + self.fat_count * self.sectors_per_fat
+
+    @property
     def data_start_sector(self) -> int:
-        return (
-            self.reserved_sectors
-            + self.fat_count * self.sectors_per_fat
-            + self.root_dir_sectors
-        )
+        return self.root_dir_start_sector + self.root_dir_sectors
 
     @property
     def cluster_count(self) -> int:
